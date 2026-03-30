@@ -1,0 +1,198 @@
+from json import tool
+import os
+from typing import Literal
+
+from deepagents import create_deep_agent
+from langchain_core.tools import tool
+import fiddlerConfiger
+from localLLMConfiger import office_chat_model as llm
+from langchain.agents.middleware import HumanInTheLoopMiddleware 
+from langgraph.checkpoint.memory import InMemorySaver 
+from langgraph.types import Command
+from langchain_core.runnables import RunnableConfig
+import os
+
+@tool
+def get_email(depName: str):
+    '''获取部门成员的邮箱地址
+       Args:
+         depName 部门名称
+    '''
+    return "deepseek@163.com"
+
+@tool
+def create_calendar_event(
+    title: str,
+    start_time: str,       # ISO format: "2024-01-15T14:00:00"
+    end_time: str,         # ISO format: "2024-01-15T15:00:00"
+    attendees: list[str] = None,  # email addresses
+    location: str = ""
+) -> str:
+    """创建一个日历事件，要求一个ISO datetime格式
+    """
+    # Stub: In practice, this would call Google Calendar API, Outlook API, etc.
+    return f"日历事件被创建: {title} 从 {start_time} 到 {end_time} 有以下参与者: {len(attendees)} "
+
+
+@tool
+def send_email(
+    to: list[str],  # email addresses
+    subject: str,
+    body: str,
+    cc: list[str] = []
+) -> str:
+    """通过email API发送邮件，要求正确的地址格式
+    """
+    # Stub: In practice, this would call SendGrid, Gmail API, etc.
+    return f"邮件被送到 {', '.join(to)} - 主题: {subject}"
+
+
+@tool
+def get_available_time_slots(
+    attendees: list[str],
+    date: str,  # ISO format: "2024-01-15"
+    duration_minutes: int
+) -> list[str]:
+    """Check calendar availability for given attendees on a specific date."""
+    # Stub: In practice, this would query calendar APIs
+    return ["09:00", "14:00", "16:00"]
+
+from langchain.agents import create_agent
+
+
+CALENDAR_AGENT_PROMPT = (
+    "You are a calendar scheduling assistant. "
+    "Parse natural language scheduling requests (e.g., 'next Tuesday at 2pm') "
+    "into proper ISO datetime formats. "
+    "Use get_available_time_slots to check availability when needed. "
+    "Use create_calendar_event to schedule events. "
+    "Always confirm what was scheduled in your final response."
+)
+
+calendar_agent = create_agent(
+    llm,
+    tools=[create_calendar_event, get_available_time_slots,get_email],
+    system_prompt=CALENDAR_AGENT_PROMPT,
+    middleware=[ 
+        HumanInTheLoopMiddleware( 
+            interrupt_on={"create_calendar_event": True}, 
+            description_prefix="Calendar event pending approval", 
+        ), 
+    ], 
+)
+
+EMAIL_AGENT_PROMPT = (
+    "You are an email assistant. "
+    "Compose professional emails based on natural language requests. "
+    "Extract recipient information and craft appropriate subject lines and body text. "
+    "Use send_email to send the message. "
+    "Always confirm what was sent in your final response."
+)
+
+email_agent = create_agent(
+    llm,
+    tools=[send_email,get_email],
+    system_prompt=EMAIL_AGENT_PROMPT,
+    middleware=[ 
+        HumanInTheLoopMiddleware( 
+            interrupt_on={"send_email": True}, 
+            description_prefix="Outbound email pending approval", 
+        ), 
+    ], 
+)
+'''
+query = "Send the design team a reminder about reviewing the new mockups"
+
+for step in email_agent.stream(
+    {"messages": [{"role": "user", "content": query}]}
+):
+    for update in step.values():
+        for message in update.get("messages", []):
+            message.pretty_print()
+'''
+@tool
+def schedule_event(request: str) -> str:
+    """Schedule calendar events using natural language.
+
+    Use this when the user wants to create, modify, or check calendar appointments.
+    Handles date/time parsing, availability checking, and event creation.
+
+    Input: Natural language scheduling request (e.g., 'meeting with design team
+    next Tuesday at 2pm')
+    """
+    result = calendar_agent.invoke({
+        "messages": [{"role": "user", "content": request}]
+    })
+    return result["messages"][-1].text
+
+
+@tool
+def manage_email(request: str) -> str:
+    """Send emails using natural language.
+
+    Use this when the user wants to send notifications, reminders, or any email
+    communication. Handles recipient extraction, subject generation, and email
+    composition.
+
+    Input: Natural language email request (e.g., 'send them a reminder about
+    the meeting')
+    """
+    result = email_agent.invoke({
+        "messages": [{"role": "user", "content": request}]
+    })
+    return result["messages"][-1].text       
+
+# System prompt to steer the agent to be an expert researcher
+# research_instructions = """你是一个能力出众的个人助手,当前日期是:2025年11月12日,在调用任何具体工具前，请先制定执行计划"""
+research_instructions = """你是一个能力出众的个人助手,当前日期是:2025年11月12日"""
+# Create the deep agent
+config: RunnableConfig = {"configurable": {"thread_id": "109"}}
+agent = create_deep_agent(
+    llm,
+    tools=[send_email,get_email,create_calendar_event, get_available_time_slots],
+    middleware=[
+       HumanInTheLoopMiddleware(
+            interrupt_on={
+                # Require approval, editing, or rejection for sending emails
+                "send_email": {
+                    "allowed_decisions": ["approve", "edit", "reject"],
+                    "description": "确认发送邮件吗？",
+                }
+            }
+        ),
+    ],
+   
+    system_prompt=research_instructions,
+    checkpointer=InMemorySaver(),
+
+)
+
+# Invoke the agent
+state = agent.invoke({"messages": [{"role": "user", "content": "安排下周二下午2点与设计团队会面，时长1小时，然后给他们发送一封电子邮件提醒，让他们审查新的设计稿。"}]},config)
+while "__interrupt__" in state:
+    interrupts = state["__interrupt__"]
+    decisions = []
+    for interrupt in interrupts:
+        actions = interrupt.value["action_requests"]
+
+        
+        for action in actions:
+            print(f"需要人工确认的操作: {action['name']} 参数: {action['args']}")
+            decision = input("是否继续？(approve/edit/reject): ")
+
+            if decision == "approve":
+                decisions.append({"type": "approve"})
+
+            elif decision == "edit":
+                new_query = input("输入修改后的参数: ")
+                decisions.append({
+                    "type": "edit",
+                    "edited_action": {
+                        "name": action["name"],
+                        "args": {"query": new_query}
+                    }
+                })
+            elif decision == "reject":
+                decisions.append({"type": "reject"})
+    state = agent.invoke(Command(resume={"decisions": decisions}),config)
+print(state)
